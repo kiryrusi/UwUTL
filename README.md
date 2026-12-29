@@ -200,3 +200,7 @@ capture/OCR, the native settings or saved words dialogs, or a live Gemini
 request. No gameplay FPS, multi-game
 compatibility, 150% scaling, stylized-font OCR accuracy, or Gemini latency
 has been measured.
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](./LICENSE).
