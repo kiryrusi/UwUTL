@@ -1,0 +1,200 @@
+# UwU
+
+UwU is a native Windows app for looking up one game word at a time.
+It captures a small area around the cursor, selects the word under it with its
+line as context, and shows an Indonesian translation in a non-activating bubble.
+The screenshot is used only locally for OCR and is never sent to Gemini.
+
+UwU is a vocabulary-building tool: it looks up and saves one selected
+game word at a time. It is not a full-screen or whole-sentence translator.
+
+## Project note
+
+UwU is an early-stage, vibe-coded learning project for experimenting
+with Rust, Windows APIs, OCR, and translation. It is a personal learning tool,
+not production-ready software; expect bugs and verify its behavior before
+relying on it.
+
+## Requirements
+
+- Windows 10 version 2004 or later (or Windows 11)
+- Stable Rust and Cargo
+- A Windows development target (the current environment uses
+  `x86_64-pc-windows-gnu`)
+
+## Build and run
+
+```powershell
+cargo build --release
+.\target\release\wordbubble-ai.exe
+```
+
+The app starts in the notification area. Press `Alt+Q` to display the loading
+bubble at the cursor. Right-click the tray icon and choose **Settings**. The
+Settings window contains preferences, the saved-word library, and an **Exit app**
+button. **Apply** saves without closing Settings; **Cancel** discards unapplied
+changes without closing it. The tray app and hotkeys remain active.
+Changes are reloaded when the Settings window closes. A launch with `--settings`
+opens Settings before starting the tray app; after the window closes, UwU
+continues in the notification area.
+A hotkey conflict is reported in the bubble; use Settings to select another
+binding. Hover mode is off by default; press `Alt+W` to toggle it.
+
+## Gemini setup
+
+1. Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey)
+   and restrict it to the Gemini API where possible.
+2. Open **Settings > API key**. The input is masked and the key is saved to
+   Windows Credential Manager for your Windows account. The app does not save
+   it in a config file or log it.
+3. Use `Alt+Q` over a word. Gemini receives only the OCR-selected word and its
+   OCR line as text, not the captured image.
+
+Google enforces per-model request and usage quotas. A `429` message means
+Gemini was reached but refused the request; check the key's project usage and
+quota in Google AI Studio, and wait for the applicable limit to reset.
+
+The default model is `gemini-3.5-flash-lite`. Change it, the source/target
+languages, lookup hotkey, hide delay, text size, or opacity from **Settings**.
+The source language uses a Windows OCR language tag, such as
+`en-US`; its OCR language pack must be installed. The app validates the model
+name and hotkey before applying them.
+
+## Argos offline mode
+
+Argos (offline) is the default translation mode. Existing settings that
+explicitly select Gemini are preserved; settings without a saved mode default
+to Argos. To use Gemini, select it under **Settings > Translation**. Argos needs
+Python 3, Argos Translate, and a model package for the selected language pair
+installed in the same Python environment. In PowerShell, install the default
+English-to-Indonesian pair with:
+
+[Argos Translate on GitHub](https://github.com/argosopentech/argos-translate)
+[Argos model catalog](https://github.com/argosopentech/argospm-index)
+
+```powershell
+python -m pip install argostranslate
+argospm update
+argospm install translate-en_id
+```
+
+The default Argos model package is about 68 MB. Install model packages while
+online; lookups then run locally without sending text to Gemini or any other
+service. If the `python` command is unavailable but the Python launcher is
+installed, UwU also tries `py -3`. Alternatively, choose the source and
+target in **Settings > Translation** and click **Download missing Argos models**
+to download and install packages for the selected languages. This requires an
+internet connection and only starts after you click the button. The Argos
+dropdown lists the 50 languages in the Argos model catalog, but not every
+language pair has a direct model. UwU can chain installed models through
+an intermediate language; the needed package route must be available, and the
+source also needs a matching Windows OCR language pack. Argos translates only
+the selected word, which keeps the bubble useful for vocabulary saving.
+Ambiguous words may not get the right sense because Argos does not use the OCR
+line as translation context.
+
+Settings is arranged into Translation, Shortcuts, Appearance, API key, Startup,
+and Saved words sections. Appearance offers light and dark themes for the
+Settings window and controls the gameplay bubble's size, opacity, and hide delay.
+The Startup section can add or remove the app from Windows login startup entries
+for the current account.
+In Translation settings, Argos offers source and target language dropdowns;
+Gemini keeps editable language fields.
+
+## Settings and translation cache
+
+Settings and translation results are stored in
+`%LOCALAPPDATA%\WordBubbleAI\wordbubble.sqlite3`. Cache entries are keyed by
+the selected word, its OCR line, source language, target language, and selected
+translation backend/model. A cache hit skips the translation work. Argos uses a
+separate cache version and keeps OCR lines distinct, so it does not reuse
+translations from another context or word-only Gemini results. The Gemini API
+key remains in Windows Credential Manager and is never written to SQLite.
+
+Per-lookup timings are written to
+`%LOCALAPPDATA%\WordBubbleAI\performance.log`. The log records capture, OCR,
+database/cache, and translation durations without recording words, OCR context,
+or API keys; it is truncated after reaching 1 MB.
+
+The bubble hide delay can be set from 1 to 15 seconds, text size from 14 to 36,
+and opacity from 50% to 100%. Lookup, save, and hover-toggle hotkeys are
+configurable; defaults are `Alt+Q`, `Alt+S`, and `Alt+W`. Escape is not
+accepted. If a hotkey is already registered by another application,
+UwU reports the conflict and keeps the previous binding.
+
+## Hover mode
+
+Press `Alt+W` to enable or disable hover mode. When enabled, UwU samples
+the cursor position every 80 ms. It captures and OCRs a region around the
+pointer, then reuses recognized word bounds while the pointer moves within that
+region. A new capture is made only after the pointer leaves the region. Hover
+mode shows no status popup when toggled and stays hidden when the pointer is not
+over a recognized word; while translating, the bubble briefly shows the word
+OCR selected. Ambiguous cursor gaps and OCR tokens containing replacement
+characters are ignored rather than guessed.
+Hover mode is toggled with `Alt+W`. Hover mode off does not capture or poll.
+Moving onto a different word or OCR line triggers a new
+lookup; an identical word and line can reuse the previous translation.
+
+Launch with `--hover` to start directly in hover mode, or `--settings` to open
+Settings at startup. Both options can be combined. Normal launches still
+default to hover mode off.
+
+## Saving words in UwU
+
+Look up a word with `Alt+Q`, then press `Alt+S` to save the word, translation,
+and OCR context in the local library. Open **Settings > Saved words** to search
+and view the entries. Saving the same word and translation again shows
+**Already saved**; a different translation is stored as another meaning.
+The library is stored in the app's SQLite database at
+`%LOCALAPPDATA%\WordBubbleAI\wordbubble.sqlite3`. No Anki installation or
+AnkiConnect add-on is used.
+
+## Implementation and safety
+
+- The bubble is a separate Win32 layered popup rendered with Direct2D and
+  DirectWrite and composited with `UpdateLayeredWindow`.
+- Settings, including API key entry and the saved-word library, use eframe/egui
+  with a light theme; the small gameplay bubble remains a native layered window
+  for low-interruption rendering.
+- `WS_EX_NOACTIVATE`, `WS_EX_TRANSPARENT`, and `SW_SHOWNOACTIVATE` keep the
+  bubble from taking focus or intercepting game input.
+- The window requests `WDA_EXCLUDEFROMCAPTURE`; this has not yet been verified
+  against Windows Graphics Capture with a layered window.
+- The process requests Per-Monitor V2 DPI awareness and uses global
+  `RegisterHotKey`; it does not install keyboard or mouse hooks or interact
+  with game memory or graphics APIs.
+- Each lookup starts one Windows Graphics Capture session for the monitor
+  under the cursor, copies a 640×192-pixel crop from the captured frame, then
+  stops the session. The crop is upscaled and contrast-adjusted in memory
+  before Windows.Media.Ocr processes it. OCR uses a persistent worker and
+  reuses its language engine between lookups. The English OCR language pack
+  must be installed. No image is stored or sent over the network.
+- Gemini uses the REST `generateContent` endpoint with a JSON response schema.
+  Requests have a six-second timeout and include only the selected word and
+  source line in the user content.
+- Exclusive fullscreen is out of scope. Use windowed or borderless-windowed
+  mode. Elevated-game hotkey behavior and display-scaling behavior still need
+  in-game testing; run the app with matching elevation if Windows prevents a
+  non-elevated app from interacting with an elevated game.
+
+## Milestone status
+
+| Milestone | Status |
+| --- | --- |
+| 1. Tray, hotkey, non-activating bubble | Implemented; desktop smoke checks pass and the user reports successful use in a game. |
+| 2. Capture, OCR, word selection | Implemented; user reports a successful lookup in one game. Game/font/DPI details, capture exclusion, and FPS were not measured. |
+| 3. Gemini and protected API key storage | Implemented and compile/unit-tested; live Gemini response still needs testing with the user's API key. |
+| 4. Cache, settings, error handling | Implemented; native settings UI has not yet been manually exercised. |
+| 5. Local saved vocabulary | Implemented; local database save, duplicate detection, and saved-words list have unit coverage. |
+| 6. Hover mode | Implemented; cached OCR word selection, repeated-word reuse, and configurable hotkey are unit-tested. |
+
+Unit tests cover crop coordinates (including negative monitor origins), OCR
+preprocessing, single-word selection with line context, Gemini JSON parsing and
+request construction, configurable hotkeys, settings validation, cache keys,
+local saved-word storage, duplicate detection, saved-words display formatting,
+and hover debounce/no-repeat behavior. Tests do not exercise live Windows
+capture/OCR, the native settings or saved words dialogs, or a live Gemini
+request. No gameplay FPS, multi-game
+compatibility, 150% scaling, stylized-font OCR accuracy, or Gemini latency
+has been measured.
