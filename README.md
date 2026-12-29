@@ -2,8 +2,10 @@
 
 UwU is a native Windows app for looking up one game word at a time.
 It captures a small area around the cursor, selects the word under it with its
-line as context, and shows an Indonesian translation in a non-activating bubble.
-The screenshot is used only locally for OCR and is never sent to Gemini.
+line as context, and shows a translation in the configured target language in a
+non-activating bubble. Source and target languages can be changed in Settings;
+Indonesian is only the default target. The screenshot is used only locally for
+OCR and is never sent to Gemini.
 
 UwU is a vocabulary-building tool: it looks up and saves one selected
 game word at a time. It is not a full-screen or whole-sentence translator.
