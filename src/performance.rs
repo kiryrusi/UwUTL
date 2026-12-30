@@ -29,6 +29,27 @@ pub struct LookupTimings {
 }
 
 pub fn record_lookup(mode: &str, outcome: &str, timings: &LookupTimings) -> io::Result<()> {
+    append_log_entry(&format!(
+        "mode={mode} outcome={outcome} cache_hit={} capture_ms={:.3} ocr_ms={:.3} db_ms={:.3} cache_ms={:.3} translate_ms={:.3} cache_write_ms={:.3} total_ms={:.3} crop={}x{} upscale={}",
+        timings.cache_hit,
+        milliseconds(timings.capture),
+        milliseconds(timings.ocr),
+        milliseconds(timings.database),
+        milliseconds(timings.cache),
+        milliseconds(timings.translation),
+        milliseconds(timings.cache_write),
+        milliseconds(timings.total),
+        timings.region_width,
+        timings.region_height,
+        timings.ocr_upscale,
+    ))
+}
+
+pub fn record_hotkey_event(event: &'static str) -> io::Result<()> {
+    append_log_entry(&format!("event={event}"))
+}
+
+fn append_log_entry(entry: &str) -> io::Result<()> {
     let _guard = LOG_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -53,21 +74,7 @@ pub fn record_lookup(mode: &str, outcome: &str, timings: &LookupTimings) -> io::
         .map_err(io::Error::other)?
         .as_millis();
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(
-        file,
-        "time_ms={timestamp} mode={mode} outcome={outcome} cache_hit={} capture_ms={:.3} ocr_ms={:.3} db_ms={:.3} cache_ms={:.3} translate_ms={:.3} cache_write_ms={:.3} total_ms={:.3} crop={}x{} upscale={}",
-        timings.cache_hit,
-        milliseconds(timings.capture),
-        milliseconds(timings.ocr),
-        milliseconds(timings.database),
-        milliseconds(timings.cache),
-        milliseconds(timings.translation),
-        milliseconds(timings.cache_write),
-        milliseconds(timings.total),
-        timings.region_width,
-        timings.region_height,
-        timings.ocr_upscale,
-    )
+    writeln!(file, "time_ms={timestamp} {entry}")
 }
 
 fn milliseconds(duration: Duration) -> f64 {

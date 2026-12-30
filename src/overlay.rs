@@ -41,7 +41,8 @@ use windows::{
         UI::WindowsAndMessaging::{
             AppendMenuW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
             DefWindowProcW, DestroyMenu, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-            GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MF_STRING, MSG,
+            GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MF_GRAYED,
+            MF_SEPARATOR, MF_STRING, MSG,
             PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
             SWP_NOACTIVATE, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
             SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_RETURNCMD, TrackPopupMenu,
@@ -57,7 +58,7 @@ use crate::{
     cache, capture, database,
     error::AppError,
     gemini::{GeminiClient, GeminiError},
-    hotkey, hover, mouse, ocr, offline,
+    google_offline, hotkey, hover, mouse, ocr, offline,
     performance::{self, LookupTimings},
     settings,
     settings::{AppSettings, OcrEngineMode, SettingsError, TranslationMode},
@@ -141,9 +142,16 @@ fn record_lookup_timing(mode: TranslationMode, outcome: &str, timings: &LookupTi
     let mode = match mode {
         TranslationMode::Gemini => "gemini",
         TranslationMode::Argos => "argos",
+        TranslationMode::GoogleOffline => "google_offline",
     };
     if let Err(error) = performance::record_lookup(mode, outcome, timings) {
         eprintln!("Could not write lookup performance log: {error}");
+    }
+}
+
+fn record_hotkey_diagnostic(event: &'static str) {
+    if let Err(error) = performance::record_hotkey_event(event) {
+        eprintln!("Could not write hotkey diagnostic: {error}");
     }
 }
 
@@ -161,6 +169,24 @@ fn clamp_bubble_position(x: i32, y: i32, bounds: windows::Win32::Foundation::REC
     let max_x = bounds.right.saturating_sub(WIDTH).max(bounds.left);
     let max_y = bounds.bottom.saturating_sub(HEIGHT).max(bounds.top);
     (x.clamp(bounds.left, max_x), y.clamp(bounds.top, max_y))
+}
+
+fn format_status_summary(
+    hover_enabled: bool,
+    translation_mode: TranslationMode,
+    ocr_engine: OcrEngineMode,
+) -> String {
+    let hover = if hover_enabled { "ON" } else { "OFF" };
+    let translator = match translation_mode {
+        TranslationMode::Argos => "Argos",
+        TranslationMode::GoogleOffline => "Google",
+        TranslationMode::Gemini => "Gemini",
+    };
+    let ocr = match ocr_engine {
+        OcrEngineMode::Windows => "WinOCR",
+        OcrEngineMode::RapidOcr => "RapidOCR",
+    };
+    format!("Hover {hover} | {translator} | {ocr}")
 }
 
 impl SaveStatus {
@@ -198,28 +224,29 @@ fn resolve_translation(
     let cache_model = match settings.translation_mode {
         TranslationMode::Gemini => settings.model.as_str(),
         TranslationMode::Argos => offline::CACHE_BACKEND,
+        TranslationMode::GoogleOffline => google_offline::CACHE_BACKEND,
+    };
+    let cache_selection = match settings.translation_mode {
+        TranslationMode::Gemini => selection.clone(),
+        TranslationMode::Argos | TranslationMode::GoogleOffline => {
+            crate::word_detection::WordSelection {
+                word: selection.word.trim().to_owned(),
+                context: String::new(),
+            }
+        }
     };
     let cache_started = Instant::now();
     let cached_translation = cache::get(
         &connection,
-        selection,
+        &cache_selection,
         &settings.source_language,
         &settings.target_language,
         cache_model,
     );
     timings.cache += cache_started.elapsed();
     if let Some(translation) = cached_translation.map_err(LookupError::Cache)? {
-        let needs_context_fallback = settings.translation_mode == TranslationMode::Argos
-            && offline::needs_context_fallback(
-                selection,
-                &translation,
-                &settings.source_language,
-                &settings.target_language,
-            );
-        if !needs_context_fallback {
-            timings.cache_hit = true;
-            return Ok(translation);
-        }
+        timings.cache_hit = true;
+        return Ok(translation);
     }
 
     let translation_started = Instant::now();
@@ -242,13 +269,19 @@ fn resolve_translation(
             &settings.target_language,
         )
         .map_err(|error| LookupError::Translation(TranslationError::Offline(error))),
+        TranslationMode::GoogleOffline => google_offline::translate(
+            selection,
+            &settings.source_language,
+            &settings.target_language,
+        )
+        .map_err(|error| LookupError::Translation(TranslationError::GoogleOffline(error))),
     };
     timings.translation = translation_started.elapsed();
     let translation = translated?;
     let cache_write_started = Instant::now();
     let cache_write = cache::put(
         &connection,
-        selection,
+        &cache_selection,
         &settings.source_language,
         &settings.target_language,
         cache_model,
@@ -257,6 +290,30 @@ fn resolve_translation(
     timings.cache_write += cache_write_started.elapsed();
     cache_write.map_err(LookupError::Cache)?;
     Ok(translation)
+}
+
+fn prewarm_translation_worker(mode: TranslationMode) {
+    match mode {
+        TranslationMode::Argos => {
+            let _ = thread::Builder::new()
+                .name("wordbubble-argos-prewarm".to_owned())
+                .spawn(|| {
+                    if let Err(error) = offline::prewarm() {
+                        eprintln!("Could not prewarm the Argos worker: {error}");
+                    }
+                });
+        }
+        TranslationMode::GoogleOffline => {
+            let _ = thread::Builder::new()
+                .name("wordbubble-google-prewarm".to_owned())
+                .spawn(|| {
+                    if let Err(error) = google_offline::prewarm() {
+                        eprintln!("Could not prewarm the Google offline worker: {error}");
+                    }
+                });
+        }
+        TranslationMode::Gemini => {}
+    }
 }
 
 struct D2dRenderer {
@@ -356,29 +413,46 @@ impl Overlay {
             let save = hotkey::HotkeyBinding::default_save();
             let hover = hotkey::HotkeyBinding::default_hover();
             match hotkey::register(hwnd, hotkey::LOOKUP_HOTKEY_ID, lookup) {
-                Ok(()) => overlay.hotkey_registered[0] = true,
+                Ok(()) => {
+                    overlay.hotkey_registered[0] = true;
+                    record_hotkey_diagnostic("lookup_registered");
+                }
                 Err(error) => {
+                    record_hotkey_diagnostic("lookup_registration_failed");
                     eprintln!("Default lookup hotkey is unavailable: {error}");
                     overlay.startup_hotkey_conflict = true;
                 }
             }
             match hotkey::register(hwnd, hotkey::SAVE_HOTKEY_ID, save) {
-                Ok(()) => overlay.hotkey_registered[1] = true,
+                Ok(()) => {
+                    overlay.hotkey_registered[1] = true;
+                    record_hotkey_diagnostic("save_registered");
+                }
                 Err(error) => {
+                    record_hotkey_diagnostic("save_registration_failed");
                     eprintln!("Default save hotkey is unavailable: {error}");
                     overlay.startup_hotkey_conflict = true;
                 }
             }
             match hotkey::register(hwnd, hotkey::HOVER_HOTKEY_ID, hover) {
-                Ok(()) => overlay.hotkey_registered[2] = true,
+                Ok(()) => {
+                    overlay.hotkey_registered[2] = true;
+                    record_hotkey_diagnostic("hover_registered");
+                }
                 Err(error) => {
+                    record_hotkey_diagnostic("hover_registration_failed");
                     eprintln!("Default hover hotkey is unavailable: {error}");
                     overlay.startup_hotkey_conflict = true;
                 }
             }
-            if start_hover && SetTimer(Some(hwnd), HOVER_TIMER, HOVER_POLL_INTERVAL_MS, None) == 0 {
-                eprintln!("Could not start hover cursor tracking.");
-                overlay.hover_enabled = false;
+            if start_hover {
+                if SetTimer(Some(hwnd), HOVER_TIMER, HOVER_POLL_INTERVAL_MS, None) == 0 {
+                    record_hotkey_diagnostic("hover_startup_timer_failed");
+                    eprintln!("Could not start hover cursor tracking.");
+                    overlay.hover_enabled = false;
+                } else {
+                    record_hotkey_diagnostic("hover_enabled_at_startup");
+                }
             }
         }
         overlay.start_settings_load()?;
@@ -608,23 +682,45 @@ impl Overlay {
     }
 
     fn show_bubble(&mut self, text: &str) {
-        self.show_bubble_with_timer(text, true);
+        self.show_bubble_with_duration(text, Some(self.settings.hide_after_seconds * 1000));
     }
 
     fn show_hover_bubble(&mut self, text: &str) {
-        self.show_bubble_with_timer(text, false);
+        self.show_bubble_with_duration(text, None);
     }
 
     fn show_loading_bubble(&mut self) {
-        self.show_bubble_with_timer("Looking up...", false);
+        self.show_bubble_with_duration("Looking up...", None);
     }
 
     fn show_reading_word(&mut self, word: &str) {
         let word: String = word.chars().take(32).collect();
-        self.show_bubble_with_timer(&format!("Reading: {word}"), false);
+        self.show_bubble_with_duration(&format!("Reading: {word}"), None);
     }
 
-    fn show_bubble_with_timer(&mut self, text: &str, auto_hide: bool) {
+    fn show_status_toast(&mut self, text: &str) {
+        let previous_status = self.save_status;
+        self.save_status = SaveStatus::NotAvailable;
+        self.show_bubble_with_duration(text, Some(1500));
+        self.save_status = previous_status;
+    }
+
+    fn status_summary(&self) -> String {
+        format_status_summary(
+            self.hover_enabled,
+            self.settings.translation_mode,
+            self.settings.ocr_engine,
+        )
+    }
+
+    fn update_tray_status(&self) {
+        let tooltip = format!("UwU | {}", self.status_summary());
+        if let Err(error) = self._tray.set_tooltip(&tooltip) {
+            eprintln!("Could not update tray tooltip: {error}");
+        }
+    }
+
+    fn show_bubble_with_duration(&mut self, text: &str, auto_hide_ms: Option<u32>) {
         let bounds = match capture::monitor_bounds(self.cursor) {
             Ok(bounds) => Some(bounds),
             Err(error) => {
@@ -670,13 +766,8 @@ impl Overlay {
                 return;
             }
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            if auto_hide
-                && SetTimer(
-                    Some(self.hwnd),
-                    HIDE_TIMER,
-                    self.settings.hide_after_seconds * 1000,
-                    None,
-                ) == 0
+            if let Some(duration_ms) = auto_hide_ms
+                && SetTimer(Some(self.hwnd), HIDE_TIMER, duration_ms, None) == 0
             {
                 eprintln!("Could not start the bubble hide timer.");
             }
@@ -839,11 +930,21 @@ impl Overlay {
             return;
         }
         self.settings = settings;
+        self.update_tray_status();
+        let active_mode = self.settings.translation_mode;
         if source_language_changed || translation_settings_changed {
-            if let Err(error) = offline::reset_worker() {
-                eprintln!("Could not reload the Argos worker after settings changed: {error}");
+            if active_mode != TranslationMode::Argos
+                && let Err(error) = offline::reset_worker()
+            {
+                eprintln!("Could not stop the unused Argos worker: {error}");
+            }
+            if active_mode != TranslationMode::GoogleOffline
+                && let Err(error) = google_offline::reset_worker()
+            {
+                eprintln!("Could not stop the unused Google offline worker: {error}");
             }
         }
+        prewarm_translation_worker(active_mode);
         if source_language_changed {
             self.hover_epoch.fetch_add(1, Ordering::Relaxed);
             self.hover_capture_in_flight = false;
@@ -1000,6 +1101,7 @@ impl Overlay {
         unsafe {
             if self.hover_enabled {
                 let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
+                record_hotkey_diagnostic("hover_disabled");
                 self.hover_enabled = false;
                 self.hover_epoch.fetch_add(1, Ordering::Relaxed);
                 if self.hover_lookup_in_flight {
@@ -1015,11 +1117,14 @@ impl Overlay {
                 self.hover_retry_after = None;
                 self.hover_miss_since = None;
                 self.reset_hover_refresh();
-                self.hide();
+                self.update_tray_status();
+                self.show_status_toast("Hover OFF");
             } else if SetTimer(Some(self.hwnd), HOVER_TIMER, HOVER_POLL_INTERVAL_MS, None) == 0 {
+                record_hotkey_diagnostic("hover_timer_failed");
                 eprintln!("Could not start hover cursor tracking.");
                 self.hide();
             } else {
+                record_hotkey_diagnostic("hover_enabled");
                 self.hover_enabled = true;
                 self.hover_epoch.fetch_add(1, Ordering::Relaxed);
                 self.hover_capture_in_flight = false;
@@ -1032,7 +1137,9 @@ impl Overlay {
                 self.hover_miss_since = None;
                 self.reset_hover_refresh();
                 self.hover_lookup_in_flight = false;
-                self.hide();
+                self.update_tray_status();
+                let toast = self.status_summary();
+                self.show_status_toast(&toast);
             }
         }
     }
@@ -1044,6 +1151,7 @@ impl Overlay {
         let cursor = match mouse::cursor_position() {
             Ok(cursor) => cursor,
             Err(error) => {
+                record_hotkey_diagnostic("hover_cursor_read_failed");
                 eprintln!("Could not read cursor position for hover mode: {error}");
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), HOVER_TIMER);
@@ -1059,6 +1167,7 @@ impl Overlay {
                 self.hover_miss_since = None;
                 self.hover_lookup_in_flight = false;
                 self.reset_hover_refresh();
+                self.update_tray_status();
                 self.hide();
                 return;
             }
@@ -1313,6 +1422,23 @@ fn lookup_error_message(error: &LookupError) -> &'static str {
             eprintln!("Offline translation failed: {error}");
             "Argos offline translation failed"
         }
+        LookupError::Translation(TranslationError::GoogleOffline(
+            google_offline::GoogleOfflineError::PythonUnavailable,
+        )) => "Install Python 3.10+ for Google offline",
+        LookupError::Translation(TranslationError::GoogleOffline(
+            google_offline::GoogleOfflineError::PackageNotInstalled,
+        )) => "Install offline-translate for Google offline",
+        LookupError::Translation(TranslationError::GoogleOffline(
+            google_offline::GoogleOfflineError::ModelNotInstalled,
+        )) => "Download Google offline packs in Settings",
+        LookupError::Translation(TranslationError::GoogleOffline(
+            google_offline::GoogleOfflineError::UnsupportedLanguage
+            | google_offline::GoogleOfflineError::UnsupportedModelFormat(_),
+        )) => "Language unavailable in Google offline",
+        LookupError::Translation(TranslationError::GoogleOffline(error)) => {
+            eprintln!("Google offline translation failed: {error}");
+            "Google offline translation failed"
+        }
     }
 }
 
@@ -1341,12 +1467,21 @@ fn apply_hotkeys(
     previous: &AppSettings,
     next: &AppSettings,
 ) -> Result<(), hotkey::HotkeyUpdateError> {
-    *registration = hotkey::replace_all(
+    let result = hotkey::replace_all(
         hwnd,
         hotkey_pair(previous)?,
         hotkey_pair(next)?,
         *registration,
-    )?;
+    );
+    let event = match &result {
+        Ok(_) => "configured_hotkeys_applied",
+        Err(hotkey::HotkeyUpdateError::Invalid) => "configured_hotkeys_invalid",
+        Err(hotkey::HotkeyUpdateError::Conflict) => "configured_hotkeys_conflict",
+        Err(hotkey::HotkeyUpdateError::Unregister) => "configured_hotkeys_unregister_failed",
+        Err(hotkey::HotkeyUpdateError::Restore) => "configured_hotkeys_restore_failed",
+    };
+    record_hotkey_diagnostic(event);
+    *registration = result?;
     Ok(())
 }
 
@@ -1628,14 +1763,17 @@ unsafe extern "system" fn window_proc(
             let overlay = &mut *ptr;
             match message {
                 WM_HOTKEY if wparam.0 as i32 == hotkey::LOOKUP_HOTKEY_ID => {
+                    record_hotkey_diagnostic("lookup_hotkey_received");
                     overlay.lookup();
                     return LRESULT(0);
                 }
                 WM_HOTKEY if wparam.0 as i32 == hotkey::SAVE_HOTKEY_ID => {
+                    record_hotkey_diagnostic("save_hotkey_received");
                     overlay.save_current_to_library();
                     return LRESULT(0);
                 }
                 WM_HOTKEY if wparam.0 as i32 == hotkey::HOVER_HOTKEY_ID => {
+                    record_hotkey_diagnostic("hover_hotkey_received");
                     overlay.toggle_hover_mode();
                     return LRESULT(0);
                 }
@@ -1662,7 +1800,17 @@ unsafe extern "system" fn window_proc(
                 }
                 crate::tray::TRAY_CALLBACK if lparam.0 as u32 == 0x0205 => {
                     if let Ok(menu) = CreatePopupMenu() {
+                        let status = format!("{}\0", overlay.status_summary())
+                            .encode_utf16()
+                            .collect::<Vec<_>>();
                         let settings = "Settings\0".encode_utf16().collect::<Vec<_>>();
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING | MF_GRAYED,
+                            0,
+                            windows::core::PCWSTR(status.as_ptr()),
+                        );
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, windows::core::PCWSTR::null());
                         if AppendMenuW(
                             menu,
                             MF_STRING,
@@ -1746,5 +1894,17 @@ mod tests {
         assert!(!hover_error_is_silent(&LookupError::Ocr(
             ocr::OcrError::MissingLanguagePack
         )));
+    }
+
+    #[test]
+    fn formats_active_mode_indicator_summary() {
+        assert_eq!(
+            format_status_summary(true, TranslationMode::GoogleOffline, OcrEngineMode::RapidOcr),
+            "Hover ON | Google | RapidOCR"
+        );
+        assert_eq!(
+            format_status_summary(false, TranslationMode::Argos, OcrEngineMode::Windows),
+            "Hover OFF | Argos | WinOCR"
+        );
     }
 }

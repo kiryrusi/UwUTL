@@ -11,6 +11,7 @@ mod credentials;
 mod database;
 mod error;
 mod gemini;
+mod google_offline;
 mod hotkey;
 mod hover;
 mod modern_ui;

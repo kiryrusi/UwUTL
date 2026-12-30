@@ -4,6 +4,7 @@ use tokio::runtime::Builder;
 use crate::{
     credentials::{self, CredentialError},
     gemini::{GeminiClient, GeminiError},
+    google_offline::GoogleOfflineError,
     offline::OfflineError,
     word_detection::WordSelection,
 };
@@ -18,6 +19,8 @@ pub enum TranslationError {
     Gemini(#[from] GeminiError),
     #[error(transparent)]
     Offline(#[from] OfflineError),
+    #[error(transparent)]
+    GoogleOffline(#[from] GoogleOfflineError),
     #[error("Could not initialize the translation runtime")]
     Runtime,
 }

@@ -42,8 +42,13 @@ const DEFAULT_CONTRAST: f32 = 1.5;
 const RETRY_UPSCALE: u32 = 1;
 const RETRY_CONTRAST: f32 = 1.0;
 const FALLBACK_RADIUS_SCREEN_PIXELS: f32 = 4.0;
-const RAPID_DET_MIN_SIDE_FOR_STRIP: u32 = 320;
-const RAPID_INTRA_THREADS: usize = 2;
+const RAPID_DET_MIN_SIDE_FOR_STRIP: u32 = 192;
+
+fn rapid_intra_threads() -> usize {
+    thread::available_parallelism()
+        .map(|count| (count.get() / 2).clamp(2, 6))
+        .unwrap_or(2)
+}
 
 #[derive(Debug, Error)]
 pub enum OcrError {
@@ -473,7 +478,7 @@ fn create_rapid_engine(runtime: &OcrRuntime) -> Result<RapidOcr, OcrError> {
         .with_pipeline(PipelineConfig::without_cls())
         .with_inference_options(
             InferenceOptions::new()
-                .with_intra_threads(RAPID_INTRA_THREADS)
+                .with_intra_threads(rapid_intra_threads())
                 .with_inter_threads(1)
                 .with_parallel_execution(false),
         );
@@ -526,7 +531,7 @@ fn rgba_to_rgb(region: &CapturedRegion) -> Result<RgbImage, OcrError> {
     }
 
     let mut rgb = Vec::with_capacity(region.rgba.len() / 4 * 3);
-    for pixel in region.rgba.chunks_exact(4) {
+    for pixel in region.rgba.as_chunks::<4>().0 {
         rgb.extend_from_slice(&pixel[..3]);
     }
     RgbImage::from_raw(region.width, region.height, rgb).ok_or(OcrError::InvalidImage)

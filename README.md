@@ -105,9 +105,10 @@ dropdown lists the 50 languages in the Argos model catalog, but not every
 language pair has a direct model. UwU can chain installed models through
 an intermediate language; the needed package route must be available, and the
 source also needs a matching Windows OCR language pack. Argos translates only
-the selected word, which keeps the bubble useful for vocabulary saving.
-Ambiguous words may not get the right sense because Argos does not use the OCR
-line as translation context.
+the selected word, which keeps the bubble useful for vocabulary saving. If
+Argos returns a word unchanged, UwU leaves it in the source language rather
+than translating the full OCR line. Inflected forms such as `fallen` may
+remain untranslated even though they have a meaning.
 
 Settings is arranged into Translation, Shortcuts, Appearance, API key, Startup,
 and Saved words sections. Appearance offers light and dark themes for the
@@ -115,22 +116,50 @@ Settings window and controls the gameplay bubble's size, opacity, and hide delay
 The Startup section can add or remove the app from Windows login startup entries
 for the current account.
 In Translation settings, Argos offers source and target language dropdowns;
-Gemini keeps editable language fields.
+Gemini and Google Translate keep editable language fields.
+
+## Google Translate offline mode
+
+Google Translate (offline packs) uses the
+[offline-translate project](https://github.com/asimon655/offline-translate) to
+run Google's on-device translation models locally. It does not use the Cloud
+Translation API or send selected words to a translation service. Downloading
+the catalog and language packs requires an internet connection; after download,
+lookups run locally. Google provides the language packs, which remain subject
+to Google's terms. The offline-translate project is not affiliated with Google
+and is marked Alpha.
+
+Install Python 3.10 or newer, then install the package in the same Python
+environment UwU can access:
+
+```powershell
+python -m pip install offline-translate
+```
+
+Select **Google Translate (offline packs)** in **Settings > Translation**, set
+the source OCR language tag and target language, then click **Download missing
+Google offline packs**. UwU stores the model files under
+`%LOCALAPPDATA%\WordBubbleAI\google-offline-models`. English is built in; other
+selected languages need supported packs. Some languages in Google's catalog
+use an unsupported model format and cannot be downloaded by the package. The
+source also needs its matching Windows OCR language pack when Windows OCR is
+selected.
 
 ## Settings and translation cache
 
 Settings and translation results are stored in
 `%LOCALAPPDATA%\WordBubbleAI\wordbubble.sqlite3`. Cache entries are keyed by
-the selected word, its OCR line, source language, target language, and selected
-translation backend/model. A cache hit skips the translation work. Argos uses a
-separate cache version and keeps OCR lines distinct, so it does not reuse
-translations from another context or word-only Gemini results. The Gemini API
+the selected word, its OCR line (for Gemini), source language, target
+language, and selected translation backend/model. A cache hit skips the
+translation work. Argos and Google Translate offline packs are word-only
+translators, so they share a cache entry per word across different OCR lines
+while keeping separate backend keys from Gemini. The Gemini API
 key remains in Windows Credential Manager and is never written to SQLite.
 
 Per-lookup timings are written to
-`%LOCALAPPDATA%\WordBubbleAI\performance.log`. The log records capture, OCR,
-database/cache, and translation durations without recording words, OCR context,
-or API keys; it is truncated after reaching 1 MB.
+`%LOCALAPPDATA%\WordBubbleAI\performance.log`. The log records lookup timings
+and hotkey registration/dispatch events. It does not record words, OCR context,
+or API keys, and it is truncated after reaching 1 MB.
 
 The bubble hide delay can be set from 1 to 15 seconds, text size from 14 to 36,
 and opacity from 50% to 100%. Lookup, save, and hover-toggle hotkeys are
@@ -145,8 +174,10 @@ the cursor position every 80 ms. It captures and OCRs a region around the
 pointer, then reuses recognized word bounds while the pointer moves within that
 region. A new capture is made when the pointer leaves the region, after a
 missed scan with no recognized words, or after dwelling on empty space for at
-least 500 ms (and moving at least 12 pixels from the scan origin). Hover
-mode shows no status popup when toggled and stays hidden when the pointer is not
+least 500 ms (and moving at least 12 pixels from the scan origin). Toggling
+hover mode shows a brief non-activating status indicator (`Hover ON | <translator> | <OCR>`
+or `Hover OFF`), and the tray tooltip and right-click menu reflect the current
+hover state and active modes. Hover stays hidden when the pointer is not
 over a recognized word; while translating, the bubble briefly shows the word
 OCR selected. Ambiguous cursor gaps and OCR tokens containing replacement
 characters are ignored rather than guessed.

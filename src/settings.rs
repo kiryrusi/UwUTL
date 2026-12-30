@@ -11,6 +11,7 @@ const SETTINGS_NAME: &str = "current";
 pub enum TranslationMode {
     Gemini,
     Argos,
+    GoogleOffline,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -289,5 +290,17 @@ mod tests {
         older_settings["translation_mode"] = serde_json::json!("gemini");
         let settings: AppSettings = serde_json::from_value(older_settings).unwrap();
         assert_eq!(settings.translation_mode, TranslationMode::Gemini);
+    }
+
+    #[test]
+    fn google_offline_translation_mode_round_trips() {
+        let settings = AppSettings {
+            translation_mode: TranslationMode::GoogleOffline,
+            ..AppSettings::default()
+        };
+        let serialized = serde_json::to_string(&settings).unwrap();
+        let loaded: AppSettings = serde_json::from_str(&serialized).unwrap();
+
+        assert_eq!(loaded.translation_mode, TranslationMode::GoogleOffline);
     }
 }

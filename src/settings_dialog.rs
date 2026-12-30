@@ -14,7 +14,7 @@ use windows::Win32::{
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
-    credentials, hotkey,
+    credentials, google_offline, hotkey,
     modern_ui::{self, DialogError, egui},
     offline,
     overlay::SETTINGS_UPDATED_MESSAGE,
@@ -344,7 +344,9 @@ impl SettingsPage {
 
     fn matches_search(self, query: &str) -> bool {
         let search_terms = match self {
-            Self::Translation => "translation languages model argos gemini source target",
+            Self::Translation => {
+                "translation languages model argos gemini google translate offline packs source target"
+            }
             Self::Shortcuts => "shortcuts keyboard hotkey lookup save hover",
             Self::Appearance => "appearance theme light dark bubble opacity delay text size",
             Self::ApiKey => "api key gemini credentials security",
@@ -496,16 +498,35 @@ impl SettingsApp {
 
         let source_language = self.settings.source_language.clone();
         let target_language = self.settings.target_language.clone();
+        let translation_mode = self.settings.translation_mode;
         let (sender, receiver) = mpsc::channel();
         self.model_install_receiver = Some(receiver);
         self.model_install_status = None;
         context.request_repaint_after(Duration::from_millis(300));
 
         let spawn = thread::Builder::new()
-            .name("wordbubble-argos-install".to_owned())
+            .name(
+                match translation_mode {
+                    TranslationMode::Argos => "wordbubble-argos-install",
+                    TranslationMode::GoogleOffline => "wordbubble-google-offline-install",
+                    TranslationMode::Gemini => "wordbubble-model-install",
+                }
+                .to_owned(),
+            )
             .spawn(move || {
-                let result = offline::install_models(&source_language, &target_language)
-                    .map_err(|error| error.to_string());
+                let result = match translation_mode {
+                    TranslationMode::Argos => {
+                        offline::install_models(&source_language, &target_language)
+                            .map_err(|error| error.to_string())
+                    }
+                    TranslationMode::GoogleOffline => {
+                        google_offline::install_models(&source_language, &target_language)
+                            .map_err(|error| error.to_string())
+                    }
+                    TranslationMode::Gemini => {
+                        Err("Model downloads are not available for Gemini.".to_owned())
+                    }
+                };
                 let _ = sender.send(result);
             });
         if let Err(error) = spawn {
@@ -524,7 +545,8 @@ impl SettingsApp {
         match result {
             Ok(Ok(())) => {
                 self.model_install_status = Some(Ok(
-                    "Models are ready. Save changes to use the selected languages.".to_owned(),
+                    "Language packs are ready. Save changes to use the selected languages."
+                        .to_owned(),
                 ));
                 self.model_install_receiver = None;
             }
@@ -534,7 +556,7 @@ impl SettingsApp {
             }
             Err(TryRecvError::Disconnected) => {
                 self.model_install_status = Some(Err(
-                    "Argos model installation stopped unexpectedly.".to_owned(),
+                    "Language-pack download stopped unexpectedly.".to_owned(),
                 ));
                 self.model_install_receiver = None;
             }
@@ -811,7 +833,7 @@ impl SettingsApp {
                 ui,
                 palette,
                 "Translation mode",
-                Some("Choose online or offline translation."),
+                Some("Choose an online or offline translation provider."),
                 |ui| {
                     ui.radio_value(
                         &mut self.settings.translation_mode,
@@ -823,31 +845,38 @@ impl SettingsApp {
                         TranslationMode::Argos,
                         "Argos (offline)",
                     );
+                    ui.radio_value(
+                        &mut self.settings.translation_mode,
+                        TranslationMode::GoogleOffline,
+                        "Google Translate (offline packs)",
+                    );
                 },
             );
+            let install_pending = self.model_install_receiver.is_some();
+            ui.add_enabled_ui(!install_pending, |ui| {
+                // Shared dropdowns keep source/target selection identical across all providers
+                // and prevent typos in Windows OCR language tags.
+                argos_language_combo(
+                    ui,
+                    palette,
+                    "Source language",
+                    &mut self.settings.source_language,
+                    ARGOS_LANGUAGES
+                        .iter()
+                        .map(|language| (language.ocr_tag, language.name)),
+                );
+                argos_language_combo(
+                    ui,
+                    palette,
+                    "Translate into",
+                    &mut self.settings.target_language,
+                    ARGOS_LANGUAGES
+                        .iter()
+                        .map(|language| (language.code, language.name)),
+                );
+            });
             match self.settings.translation_mode {
                 TranslationMode::Argos => {
-                    let install_pending = self.model_install_receiver.is_some();
-                    ui.add_enabled_ui(!install_pending, |ui| {
-                        argos_language_combo(
-                            ui,
-                            palette,
-                            "Source language",
-                            &mut self.settings.source_language,
-                            ARGOS_LANGUAGES
-                                .iter()
-                                .map(|language| (language.ocr_tag, language.name)),
-                        );
-                        argos_language_combo(
-                            ui,
-                            palette,
-                            "Translate into",
-                            &mut self.settings.target_language,
-                            ARGOS_LANGUAGES
-                                .iter()
-                                .map(|language| (language.code, language.name)),
-                        );
-                    });
                     if ui
                         .add_enabled(
                             !install_pending,
@@ -880,19 +909,32 @@ impl SettingsApp {
                     }
                 }
                 TranslationMode::Gemini => {
-                    settings_text_field(
-                        ui,
-                        palette,
-                        "Source language tag (e.g. en-US)",
-                        &mut self.settings.source_language,
-                    );
-                    settings_text_field(
-                        ui,
-                        palette,
-                        "Translate into",
-                        &mut self.settings.target_language,
-                    );
                     settings_text_field(ui, palette, "Gemini model", &mut self.settings.model);
+                }
+                TranslationMode::GoogleOffline => {
+                    if ui
+                        .add_enabled(
+                            !install_pending,
+                            egui::Button::new("Download missing Google offline packs"),
+                        )
+                        .clicked()
+                    {
+                        let context = ui.ctx().clone();
+                        self.start_model_install(&context);
+                    }
+                    ui.add_space(6.0);
+                    if install_pending {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking Google's catalog and downloading language packs...");
+                        });
+                    } else if let Some(status) = &self.model_install_status {
+                        let (message, color) = match status {
+                            Ok(message) => (message.as_str(), palette.success),
+                            Err(message) => (message.as_str(), palette.error),
+                        };
+                        ui.label(egui::RichText::new(message).size(12.0).color(color));
+                    }
                 }
             }
         });
@@ -903,6 +945,9 @@ impl SettingsApp {
             }
             TranslationMode::Argos => {
                 "Argos runs locally and offline. Install model packages connecting the selected languages; the source also needs a Windows OCR pack."
+            }
+            TranslationMode::GoogleOffline => {
+                "Install `offline-translate` with Python 3.10+ first. Downloaded Google packs are used locally; Windows OCR also needs its matching language pack."
             }
         };
         ui.add_space(12.0);
@@ -1681,23 +1726,21 @@ fn slider_row(
 }
 
 fn normalize_argos_languages(settings: &mut AppSettings) {
-    if settings.translation_mode == TranslationMode::Argos {
-        if !ARGOS_LANGUAGES
-            .iter()
-            .any(|language| language.ocr_tag == settings.source_language)
-        {
-            settings.source_language = ARGOS_DEFAULT_SOURCE_LANGUAGE.to_owned();
-        }
-        if let Some(language) = ARGOS_LANGUAGES.iter().find(|language| {
-            language.code == settings.target_language
-                || language
-                    .name
-                    .eq_ignore_ascii_case(&settings.target_language)
-        }) {
-            settings.target_language = language.code.to_owned();
-        } else {
-            settings.target_language = ARGOS_DEFAULT_TARGET_LANGUAGE.to_owned();
-        }
+    if !ARGOS_LANGUAGES
+        .iter()
+        .any(|language| language.ocr_tag == settings.source_language)
+    {
+        settings.source_language = ARGOS_DEFAULT_SOURCE_LANGUAGE.to_owned();
+    }
+    if let Some(language) = ARGOS_LANGUAGES.iter().find(|language| {
+        language.code == settings.target_language
+            || language
+                .name
+                .eq_ignore_ascii_case(&settings.target_language)
+    }) {
+        settings.target_language = language.code.to_owned();
+    } else {
+        settings.target_language = ARGOS_DEFAULT_TARGET_LANGUAGE.to_owned();
     }
 }
 
@@ -1748,18 +1791,20 @@ mod tests {
     }
 
     #[test]
-    fn gemini_mode_keeps_custom_language_choices() {
-        let mut settings = AppSettings {
-            translation_mode: TranslationMode::Gemini,
-            source_language: "fr-FR".to_owned(),
-            target_language: "Japanese".to_owned(),
-            ..AppSettings::default()
-        };
+    fn gemini_and_google_offline_share_dropdown_normalization() {
+        for mode in [TranslationMode::Gemini, TranslationMode::GoogleOffline] {
+            let mut settings = AppSettings {
+                translation_mode: mode,
+                source_language: "fr-FR".to_owned(),
+                target_language: "Japanese".to_owned(),
+                ..AppSettings::default()
+            };
 
-        normalize_argos_languages(&mut settings);
+            normalize_argos_languages(&mut settings);
 
-        assert_eq!(settings.source_language, "fr-FR");
-        assert_eq!(settings.target_language, "Japanese");
+            assert_eq!(settings.source_language, "fr-FR");
+            assert_eq!(settings.target_language, "ja");
+        }
     }
 
     #[test]
@@ -1804,6 +1849,7 @@ mod tests {
     fn settings_search_matches_pages_and_relevant_setting_terms() {
         assert!(SettingsPage::Appearance.matches_search("opacity"));
         assert!(SettingsPage::ApiKey.matches_search("Gemini API"));
+        assert!(SettingsPage::Translation.matches_search("Google offline"));
         assert!(!SettingsPage::Startup.matches_search("opacity"));
         assert!(SettingsPage::Translation.matches_search(""));
     }
