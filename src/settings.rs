@@ -13,6 +13,19 @@ pub enum TranslationMode {
     Argos,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrEngineMode {
+    Windows,
+    RapidOcr,
+}
+
+impl Default for OcrEngineMode {
+    fn default() -> Self {
+        Self::Windows
+    }
+}
+
 impl Default for TranslationMode {
     fn default() -> Self {
         Self::Argos
@@ -36,6 +49,7 @@ impl Default for AppearanceTheme {
 #[serde(default, deny_unknown_fields)]
 pub struct AppSettings {
     pub translation_mode: TranslationMode,
+    pub ocr_engine: OcrEngineMode,
     pub appearance_theme: AppearanceTheme,
     pub source_language: String,
     pub target_language: String,
@@ -53,6 +67,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             translation_mode: TranslationMode::Argos,
+            ocr_engine: OcrEngineMode::Windows,
             appearance_theme: AppearanceTheme::Light,
             source_language: "en-US".to_owned(),
             target_language: "Indonesian".to_owned(),
@@ -177,6 +192,7 @@ mod tests {
     fn argos_is_the_default_translation_mode() {
         let settings = AppSettings::default();
         assert_eq!(settings.translation_mode, TranslationMode::Argos);
+        assert_eq!(settings.ocr_engine, OcrEngineMode::Windows);
         assert_eq!(settings.appearance_theme, AppearanceTheme::Light);
         assert_eq!(settings.source_language, "en-US");
         assert_eq!(settings.target_language, "Indonesian");
@@ -237,6 +253,7 @@ mod tests {
         database::initialize(&connection).unwrap();
         let settings = AppSettings {
             translation_mode: TranslationMode::Argos,
+            ocr_engine: OcrEngineMode::RapidOcr,
             appearance_theme: AppearanceTheme::Dark,
             target_language: "Japanese".to_owned(),
             lookup_hotkey: "Ctrl+Shift+F8".to_owned(),
@@ -263,6 +280,7 @@ mod tests {
         });
         let settings: AppSettings = serde_json::from_value(older_settings.clone()).unwrap();
         assert_eq!(settings.translation_mode, TranslationMode::Argos);
+        assert_eq!(settings.ocr_engine, OcrEngineMode::Windows);
         assert_eq!(settings.appearance_theme, AppearanceTheme::Light);
         assert_eq!(settings.save_hotkey, "Alt+S");
         assert_eq!(settings.hover_hotkey, "Alt+W");

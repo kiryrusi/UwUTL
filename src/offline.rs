@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::word_detection::WordSelection;
 
-pub const CACHE_BACKEND: &str = "argos-multilingual-word-v5";
+pub const CACHE_BACKEND: &str = "argos-multilingual-context-v7";
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -162,6 +162,8 @@ pub enum OfflineError {
     WorkerState,
     #[error("Argos returned an empty translation")]
     EmptyTranslation,
+    #[error("Argos returned the original word and context without translating either")]
+    UnchangedTranslation,
 }
 
 #[derive(Deserialize)]
@@ -298,20 +300,184 @@ pub fn translate(
 ) -> Result<String, OfflineError> {
     let from = source_code(source_language)?;
     let to = target_code(target_language)?;
+    if is_likely_proper_name(selection) {
+        return Ok(selection.word.trim().to_owned());
+    }
+
     let worker = WORKER.get_or_init(|| Mutex::new(None));
     let mut worker = worker.lock().map_err(|_| OfflineError::WorkerState)?;
     if worker.is_none() {
         *worker = Some(ArgosWorker::start()?);
     }
-    let result =
-        worker
-            .as_mut()
-            .ok_or(OfflineError::WorkerState)?
-            .translate(&selection.word, &from, &to);
+    let result = match worker.as_mut().ok_or(OfflineError::WorkerState) {
+        Ok(worker) => match worker.translate(&selection.word, &from, &to) {
+            Ok(word_translation)
+                if needs_context_fallback_for_codes(selection, &word_translation, &from, &to) =>
+            {
+                let context = selection.context.trim();
+                let (protected_context, protected_names) = protect_internal_proper_names(context);
+                match worker.translate(&protected_context, &from, &to) {
+                    Ok(context_translation) => {
+                        let context_translation =
+                            restore_protected_names(context_translation, &protected_names);
+                        if same_text(context, &context_translation) {
+                            Err(OfflineError::UnchangedTranslation)
+                        } else {
+                            Ok(context_translation)
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            result => result,
+        },
+        Err(error) => Err(error),
+    };
     if result.is_err() {
         *worker = None;
     }
     result
+}
+
+pub fn needs_context_fallback(
+    selection: &WordSelection,
+    translation: &str,
+    source_language: &str,
+    target_language: &str,
+) -> bool {
+    let (Ok(from), Ok(to)) = (source_code(source_language), target_code(target_language)) else {
+        return false;
+    };
+    needs_context_fallback_for_codes(selection, translation, &from, &to)
+}
+
+pub fn is_likely_proper_name(selection: &WordSelection) -> bool {
+    let word = selection.word.trim();
+    let Some((_, first_letter)) = word
+        .char_indices()
+        .find(|(_, character)| character.is_alphabetic())
+    else {
+        return false;
+    };
+    if !first_letter.is_uppercase() {
+        return false;
+    }
+
+    selection
+        .context
+        .find(word)
+        .is_some_and(|start| has_words_since_sentence_boundary(&selection.context, start))
+}
+
+fn internal_proper_names(context: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut search_from = 0;
+    for token in context.split_whitespace() {
+        let Some(relative_start) = context[search_from..].find(token) else {
+            continue;
+        };
+        let token_start = search_from + relative_start;
+        search_from = token_start + token.len();
+
+        let Some((core_start, core_end)) = token_bounds(token) else {
+            continue;
+        };
+        let core = &token[core_start..core_end];
+        let Some(first_letter) = core.chars().find(|character| character.is_alphabetic()) else {
+            continue;
+        };
+        if first_letter.is_uppercase()
+            && has_words_since_sentence_boundary(context, token_start + core_start)
+            && !names.iter().any(|name| name == core)
+        {
+            names.push(core.to_owned());
+        }
+    }
+    names
+}
+
+fn token_bounds(token: &str) -> Option<(usize, usize)> {
+    let start = token
+        .char_indices()
+        .find(|(_, character)| character.is_alphanumeric())?
+        .0;
+    let (last_index, last_character) = token
+        .char_indices()
+        .rev()
+        .find(|(_, character)| character.is_alphanumeric())?;
+    Some((start, last_index + last_character.len_utf8()))
+}
+
+fn has_words_since_sentence_boundary(context: &str, position: usize) -> bool {
+    let prefix = &context[..position];
+    let sentence_start = prefix
+        .rfind(|character| matches!(character, '.' | '!' | '?' | '\n'))
+        .map_or(0, |index| index + 1);
+    prefix[sentence_start..].chars().any(char::is_alphanumeric)
+}
+
+fn protect_internal_proper_names(context: &str) -> (String, Vec<(String, String)>) {
+    let mut protected_context = context.to_owned();
+    let protected_names = internal_proper_names(context)
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let placeholder = format!("QZXUWUTLNAME{index}XZQ");
+            protected_context = protected_context.replace(&name, &placeholder);
+            (placeholder, name)
+        })
+        .collect();
+    (protected_context, protected_names)
+}
+
+fn restore_protected_names(
+    mut translation: String,
+    protected_names: &[(String, String)],
+) -> String {
+    for (placeholder, name) in protected_names {
+        translation = replace_ascii_case_insensitive(&translation, placeholder, name);
+    }
+    translation
+}
+
+fn replace_ascii_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while cursor < text.len() {
+        let remaining = &text[cursor..];
+        if remaining.len() >= needle.len()
+            && remaining.is_char_boundary(needle.len())
+            && remaining[..needle.len()].eq_ignore_ascii_case(needle)
+        {
+            output.push_str(replacement);
+            cursor += needle.len();
+        } else if let Some(character) = remaining.chars().next() {
+            output.push(character);
+            cursor += character.len_utf8();
+        } else {
+            break;
+        }
+    }
+    output
+}
+
+fn needs_context_fallback_for_codes(
+    selection: &WordSelection,
+    translation: &str,
+    from: &str,
+    to: &str,
+) -> bool {
+    let word = selection.word.trim();
+    let context = selection.context.trim();
+    from != to
+        && !is_likely_proper_name(selection)
+        && !word.is_empty()
+        && context.split_whitespace().count() > 1
+        && same_text(word, translation)
+}
+
+fn same_text(left: &str, right: &str) -> bool {
+    left.trim().eq_ignore_ascii_case(right.trim())
 }
 
 pub fn reset_worker() -> Result<(), OfflineError> {
@@ -428,6 +594,79 @@ fn valid_language_code(code: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_internal_capitalized_terms_out_of_argos_translation() {
+        let proper_name = WordSelection {
+            word: "Reunion".to_owned(),
+            context: "This place... is filled with fallen Reunion.".to_owned(),
+        };
+        assert!(is_likely_proper_name(&proper_name));
+        assert_eq!(internal_proper_names(&proper_name.context), vec!["Reunion"]);
+        assert!(!needs_context_fallback(
+            &proper_name,
+            "Reunion",
+            "en-US",
+            "id"
+        ));
+        let common_word = WordSelection {
+            word: "fallen".to_owned(),
+            context: proper_name.context.clone(),
+        };
+        assert!(needs_context_fallback(
+            &common_word,
+            "fallen",
+            "en-US",
+            "id"
+        ));
+
+        let sentence_start = WordSelection {
+            word: "The".to_owned(),
+            context: "The blood from his wounds".to_owned(),
+        };
+        assert!(!is_likely_proper_name(&sentence_start));
+        assert!(internal_proper_names(&sentence_start.context).is_empty());
+        assert!(needs_context_fallback(
+            &sentence_start,
+            "The",
+            "en-US",
+            "id"
+        ));
+    }
+
+    #[test]
+    fn falls_back_to_context_when_argos_leaves_a_word_unchanged() {
+        let selection = WordSelection {
+            word: "The".to_owned(),
+            context: "The blood from his wounds".to_owned(),
+        };
+        assert!(needs_context_fallback(&selection, "the", "en-US", "id"));
+        assert!(!needs_context_fallback(&selection, "darah", "en-US", "id"));
+        assert!(!needs_context_fallback(&selection, "The", "en-US", "en"));
+
+        let no_context = WordSelection {
+            word: "The".to_owned(),
+            context: "The".to_owned(),
+        };
+        assert!(!needs_context_fallback(&no_context, "The", "en-US", "id"));
+    }
+
+    #[test]
+    fn protects_and_restores_internal_proper_names_in_context() {
+        let context = "This place... is filled with fallen Reunion.";
+        let (protected, names) = protect_internal_proper_names(context);
+        assert!(!protected.contains("Reunion"));
+        assert_eq!(names.len(), 1);
+
+        let simulated_translation = format!(
+            "Tempat ini penuh dengan Reuni yang jatuh. {}",
+            names[0].0.to_ascii_lowercase()
+        );
+        assert_eq!(
+            restore_protected_names(simulated_translation, &names),
+            "Tempat ini penuh dengan Reuni yang jatuh. Reunion"
+        );
+    }
 
     #[test]
     fn maps_configured_language_names_and_tags_to_argos_codes() {

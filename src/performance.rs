@@ -23,6 +23,9 @@ pub struct LookupTimings {
     pub cache_write: Duration,
     pub total: Duration,
     pub cache_hit: bool,
+    pub region_width: u32,
+    pub region_height: u32,
+    pub ocr_upscale: u32,
 }
 
 pub fn record_lookup(mode: &str, outcome: &str, timings: &LookupTimings) -> io::Result<()> {
@@ -52,7 +55,7 @@ pub fn record_lookup(mode: &str, outcome: &str, timings: &LookupTimings) -> io::
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     writeln!(
         file,
-        "time_ms={timestamp} mode={mode} outcome={outcome} cache_hit={} capture_ms={:.3} ocr_ms={:.3} db_ms={:.3} cache_ms={:.3} translate_ms={:.3} cache_write_ms={:.3} total_ms={:.3}",
+        "time_ms={timestamp} mode={mode} outcome={outcome} cache_hit={} capture_ms={:.3} ocr_ms={:.3} db_ms={:.3} cache_ms={:.3} translate_ms={:.3} cache_write_ms={:.3} total_ms={:.3} crop={}x{} upscale={}",
         timings.cache_hit,
         milliseconds(timings.capture),
         milliseconds(timings.ocr),
@@ -61,6 +64,9 @@ pub fn record_lookup(mode: &str, outcome: &str, timings: &LookupTimings) -> io::
         milliseconds(timings.translation),
         milliseconds(timings.cache_write),
         milliseconds(timings.total),
+        timings.region_width,
+        timings.region_height,
+        timings.ocr_upscale,
     )
 }
 

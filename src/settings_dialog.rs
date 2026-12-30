@@ -18,7 +18,7 @@ use crate::{
     modern_ui::{self, DialogError, egui},
     offline,
     overlay::SETTINGS_UPDATED_MESSAGE,
-    settings::{self, AppSettings, AppearanceTheme, SettingsError, TranslationMode},
+    settings::{self, AppSettings, AppearanceTheme, OcrEngineMode, SettingsError, TranslationMode},
     startup,
     vocabulary::{self, SavedWord},
 };
@@ -785,6 +785,27 @@ impl SettingsApp {
     }
 
     fn translation_page(&mut self, ui: &mut egui::Ui, palette: SettingsPalette) {
+        settings_card(ui, palette, "OCR engine", |ui| {
+            settings_row(
+                ui,
+                palette,
+                "Text recognition",
+                Some("Needs internet once to download its model; recognition then runs locally."),
+                |ui| {
+                    ui.radio_value(
+                        &mut self.settings.ocr_engine,
+                        OcrEngineMode::Windows,
+                        "Windows OCR",
+                    );
+                    ui.radio_value(
+                        &mut self.settings.ocr_engine,
+                        OcrEngineMode::RapidOcr,
+                        "PaddleOCR (RapidOCR)",
+                    );
+                },
+            );
+        });
+        ui.add_space(14.0);
         settings_card(ui, palette, "Languages and model", |ui| {
             settings_row(
                 ui,
@@ -1739,6 +1760,19 @@ mod tests {
 
         assert_eq!(settings.source_language, "fr-FR");
         assert_eq!(settings.target_language, "Japanese");
+    }
+
+    #[test]
+    fn settings_from_ui_preserves_selected_ocr_engine() {
+        let settings = AppSettings {
+            ocr_engine: OcrEngineMode::RapidOcr,
+            ..AppSettings::default()
+        };
+
+        assert_eq!(
+            settings_from_ui(&settings).unwrap().ocr_engine,
+            OcrEngineMode::RapidOcr
+        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ use windows::Win32::{
 
 use crate::{
     error::AppError,
+    ocr,
     overlay::{Overlay, SETTINGS_DIALOG_CLOSED_MESSAGE},
     settings, settings_dialog,
 };
@@ -19,6 +20,7 @@ struct StartupOptions {
     start_hover: bool,
     open_settings_on_start: bool,
     settings_owner_hwnd: Option<usize>,
+    save_ocr_debug: bool,
 }
 
 fn parse_arguments(arguments: impl Iterator<Item = OsString>) -> Result<StartupOptions, AppError> {
@@ -29,6 +31,8 @@ fn parse_arguments(arguments: impl Iterator<Item = OsString>) -> Result<StartupO
             options.start_hover = true;
         } else if argument == "--settings" {
             options.open_settings_on_start = true;
+        } else if argument == "--save-ocr-debug" {
+            options.save_ocr_debug = true;
         } else if argument == "--settings-owner-hwnd" {
             options.settings_owner_hwnd = Some(
                 arguments
@@ -53,6 +57,7 @@ pub fn run() -> Result<(), AppError> {
     }
 
     let options = parse_arguments(std::env::args_os().skip(1))?;
+    ocr::set_debug_dump_enabled(options.save_ocr_debug);
 
     if options.open_settings_on_start {
         let current_settings = settings::load()?;
@@ -98,10 +103,15 @@ mod tests {
 
     #[test]
     fn parses_combined_hover_and_settings_arguments() {
-        let options =
-            parse_arguments(["--hover", "--settings"].into_iter().map(OsString::from)).unwrap();
+        let options = parse_arguments(
+            ["--hover", "--settings", "--save-ocr-debug"]
+                .into_iter()
+                .map(OsString::from),
+        )
+        .unwrap();
         assert!(options.start_hover);
         assert!(options.open_settings_on_start);
+        assert!(options.save_ocr_debug);
         assert_eq!(options.settings_owner_hwnd, None);
     }
 

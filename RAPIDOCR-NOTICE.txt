@@ -1,0 +1,13 @@
+RapidOCR Rust implementation
+  rapidocr-core 0.3.1
+  Copyright White-NX contributors
+  Licensed under the Apache License, Version 2.0.
+  https://github.com/White-NX/rapidocr-rs
+
+RapidOCR model assets
+  PP-OCRv6 small assets are downloaded from the RapidAI/RapidOCR ModelScope
+  repository on first use. The repository declares Apache License 2.0.
+  Copyright RapidOCR Authors.
+  https://www.modelscope.cn/models/RapidAI/RapidOCR
+
+The Apache License 2.0 text is included in LICENSE-APACHE-2.0.txt.

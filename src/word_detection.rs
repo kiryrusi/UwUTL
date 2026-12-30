@@ -30,11 +30,26 @@ pub struct WordSelection {
     pub context: String,
 }
 
+#[cfg(test)]
 pub fn select_word(
     lines: &[RecognizedLine],
     cursor: PointF,
     fallback_radius: f32,
 ) -> Option<WordSelection> {
+    select_word_scaled(lines, cursor, fallback_radius, 1.0)
+}
+
+pub fn select_word_scaled(
+    lines: &[RecognizedLine],
+    cursor: PointF,
+    fallback_radius: f32,
+    scale: f32,
+) -> Option<WordSelection> {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
     let mut closest: Option<(bool, f32, WordSelection)> = None;
     let mut ambiguous = false;
     let max_distance_squared = fallback_radius * fallback_radius;
@@ -45,17 +60,18 @@ pub fn select_word(
             if word_text.is_empty() {
                 continue;
             }
-            let contains_cursor = contains(word.bounds, cursor);
+            let bounds = expanded_hit_bounds(word.bounds, scale);
+            let contains_cursor = contains(bounds, cursor);
             let distance_squared = if contains_cursor {
-                squared_distance_to_center(cursor, word.bounds)
+                squared_distance_to_center(cursor, bounds)
             } else {
-                squared_distance_to_rect(cursor, word.bounds)
+                squared_distance_to_rect(cursor, bounds)
             };
             if !contains_cursor && distance_squared > max_distance_squared {
                 continue;
             }
             let selection = WordSelection {
-                word: word_text,
+                word: complete_word_from_line(&word_text, &line.text),
                 context: line.text.trim().to_owned(),
             };
 
@@ -120,11 +136,49 @@ fn squared_distance_to_rect(point: PointF, rect: RectF) -> f32 {
 }
 
 fn clean_word(text: &str) -> String {
-    if text.contains('\u{FFFD}') {
+    if text.contains(['\u{FFFD}', '\u{2022}', '\u{00B7}', '\u{25E6}', '\u{25AA}', '\u{25AB}']) {
         return String::new();
     }
     text.trim_matches(|character: char| !character.is_alphanumeric())
         .to_owned()
+}
+
+fn expanded_hit_bounds(bounds: RectF, scale: f32) -> RectF {
+    let screen_height = (bounds.bottom - bounds.top) / scale;
+    let padding = if screen_height.is_finite() && screen_height > 0.0 {
+        (screen_height * 0.2).clamp(1.0, 4.0) * scale
+    } else {
+        0.0
+    };
+    RectF {
+        left: bounds.left - padding,
+        top: bounds.top - padding,
+        right: bounds.right + padding,
+        bottom: bounds.bottom + padding,
+    }
+}
+
+fn complete_word_from_line(word: &str, line: &str) -> String {
+    let tokens = line
+        .split_whitespace()
+        .map(clean_word)
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+
+    let word_lower = word.to_lowercase();
+    if tokens.iter().any(|token| token.to_lowercase() == word_lower) {
+        return word.to_owned();
+    }
+
+    let word_char_count = word_lower.chars().count();
+    let mut candidates = tokens.into_iter().filter(|token| {
+        let token_lower = token.to_lowercase();
+        token_lower.chars().count() > word_char_count && token_lower.starts_with(&word_lower)
+    });
+    match (candidates.next(), candidates.next()) {
+        (Some(candidate), None) => candidate,
+        _ => word.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +223,12 @@ mod tests {
         let selected = select_word(&sample_lines(), PointF { x: 98.0, y: 10.0 }, 4.0).unwrap();
         assert_eq!(selected.word, "rusty");
         assert!(select_word(&sample_lines(), PointF { x: 120.0, y: 10.0 }, 4.0).is_none());
+    }
+
+    #[test]
+    fn selects_words_just_outside_the_ocr_box_using_text_sized_padding() {
+        let selected = select_word(&sample_lines(), PointF { x: 41.0, y: 22.0 }, 0.0).unwrap();
+        assert_eq!(selected.word, "Open");
     }
 
     #[test]
@@ -217,5 +277,114 @@ mod tests {
             }],
         }];
         assert!(select_word(&lines, PointF { x: 20.0, y: 10.0 }, 0.0).is_none());
+    }
+
+    #[test]
+    fn ignores_words_occluded_by_cursor_bullet_artifacts() {
+        let lines = vec![RecognizedLine {
+            text: "What bad tim•ng...!".to_owned(),
+            words: vec![RecognizedWord {
+                text: "tim•ng".to_owned(),
+                bounds: RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 40.0,
+                    bottom: 20.0,
+                },
+            }],
+        }];
+        assert!(select_word(&lines, PointF { x: 20.0, y: 10.0 }, 0.0).is_none());
+    }
+
+    #[test]
+    fn completes_a_partial_ocr_word_from_its_unique_line_token() {
+        let lines = vec![RecognizedLine {
+            text: "Ursus decided to abandon this place".to_owned(),
+            words: vec![RecognizedWord {
+                text: "aba".to_owned(),
+                bounds: RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 40.0,
+                    bottom: 20.0,
+                },
+            }],
+        }];
+
+        let selected = select_word(&lines, PointF { x: 20.0, y: 10.0 }, 0.0).unwrap();
+        assert_eq!(selected.word, "abandon");
+    }
+
+    #[test]
+    fn keeps_partial_ocr_word_when_line_has_ambiguous_prefixes() {
+        let lines = vec![RecognizedLine {
+            text: "The hat had a handle".to_owned(),
+            words: vec![RecognizedWord {
+                text: "ha".to_owned(),
+                bounds: RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 20.0,
+                    bottom: 20.0,
+                },
+            }],
+        }];
+
+        let selected = select_word(&lines, PointF { x: 10.0, y: 10.0 }, 0.0).unwrap();
+        assert_eq!(selected.word, "ha");
+    }
+
+    #[test]
+    fn scaled_hit_bounds_match_in_screen_pixels_across_scales() {
+        let lines_2x = vec![RecognizedLine {
+            text: "word".to_owned(),
+            words: vec![RecognizedWord {
+                text: "word".to_owned(),
+                bounds: RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 80.0,
+                    bottom: 32.0,
+                },
+            }],
+        }];
+        let lines_1x = vec![RecognizedLine {
+            text: "word".to_owned(),
+            words: vec![RecognizedWord {
+                text: "word".to_owned(),
+                bounds: RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 40.0,
+                    bottom: 16.0,
+                },
+            }],
+        }];
+
+        // 3 screen px outside bottom edge: 16 * 0.2 = 3.2 screen px padding -> hit on both 1x and 2x.
+        assert!(select_word_scaled(&lines_1x, PointF { x: 20.0, y: 19.0 }, 0.0, 1.0).is_some());
+        assert!(select_word_scaled(&lines_2x, PointF { x: 40.0, y: 38.0 }, 0.0, 2.0).is_some());
+        // 3.5 screen px outside bottom edge -> miss on both 1x and 2x.
+        assert!(select_word_scaled(&lines_1x, PointF { x: 20.0, y: 19.5 }, 0.0, 1.0).is_none());
+        assert!(select_word_scaled(&lines_2x, PointF { x: 40.0, y: 39.0 }, 0.0, 2.0).is_none());
+    }
+
+    #[test]
+    fn completes_unicode_prefix_without_byte_slice_mismatch() {
+        let lines = vec![RecognizedLine {
+            text: "Überfall in the town".to_owned(),
+            words: vec![RecognizedWord {
+                text: "üb".to_owned(),
+                bounds: RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 20.0,
+                    bottom: 20.0,
+                },
+            }],
+        }];
+
+        let selected = select_word(&lines, PointF { x: 10.0, y: 10.0 }, 0.0).unwrap();
+        assert_eq!(selected.word, "Überfall");
     }
 }

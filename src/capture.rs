@@ -23,7 +23,8 @@ use windows_capture::{
 
 use crate::mouse::Point;
 
-const REGION_WIDTH: i32 = 640;
+const LOOKUP_REGION_WIDTH: i32 = 1280;
+const HOVER_REGION_WIDTH: i32 = 1280;
 const REGION_HEIGHT: i32 = 192;
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -73,8 +74,19 @@ pub enum CaptureError {
 }
 
 pub fn capture_around(cursor: Point) -> Result<CapturedRegion, CaptureError> {
+    capture_around_with_width(cursor, LOOKUP_REGION_WIDTH)
+}
+
+pub fn capture_around_for_hover(cursor: Point) -> Result<CapturedRegion, CaptureError> {
+    capture_around_with_width(cursor, HOVER_REGION_WIDTH)
+}
+
+fn capture_around_with_width(
+    cursor: Point,
+    region_width: i32,
+) -> Result<CapturedRegion, CaptureError> {
     let (monitor, bounds) = monitor_for_point(cursor)?;
-    let crop = crop_for_monitor(cursor, bounds)?;
+    let crop = crop_for_monitor_with_width(cursor, bounds, region_width)?;
 
     let (sender, receiver) = mpsc::sync_channel(1);
     let item = Monitor::from_raw_hmonitor(monitor.0);
@@ -144,14 +156,18 @@ fn monitor_for_point(cursor: Point) -> Result<(HMONITOR, RECT), CaptureError> {
     Ok((monitor, info.rcMonitor))
 }
 
-fn crop_for_monitor(cursor: Point, bounds: RECT) -> Result<Crop, CaptureError> {
+fn crop_for_monitor_with_width(
+    cursor: Point,
+    bounds: RECT,
+    region_width: i32,
+) -> Result<Crop, CaptureError> {
     let monitor_width = bounds.right - bounds.left;
     let monitor_height = bounds.bottom - bounds.top;
     if monitor_width <= 0 || monitor_height <= 0 {
         return Err(CaptureError::MonitorBounds);
     }
 
-    let width = REGION_WIDTH.min(monitor_width);
+    let width = region_width.min(monitor_width);
     let height = REGION_HEIGHT.min(monitor_height);
     let cursor_x = cursor.x.clamp(bounds.left, bounds.right - 1);
     let cursor_y = cursor.y.clamp(bounds.top, bounds.bottom - 1);
@@ -225,7 +241,7 @@ mod tests {
 
     #[test]
     fn crop_coordinates_are_relative_to_negative_origin_monitor() {
-        let crop = crop_for_monitor(
+        let crop = crop_for_monitor_with_width(
             Point { x: -1900, y: 8 },
             RECT {
                 left: -1920,
@@ -233,18 +249,19 @@ mod tests {
                 right: 0,
                 bottom: 1080,
             },
+            LOOKUP_REGION_WIDTH,
         )
         .unwrap();
 
         assert_eq!((crop.left, crop.top), (0, 0));
         assert_eq!((crop.cursor_x, crop.cursor_y), (20, 8));
-        assert_eq!((crop.right, crop.bottom), (640, 192));
+        assert_eq!((crop.right, crop.bottom), (1280, 192));
         assert_eq!((crop.screen_left, crop.screen_top), (-1920, 0));
     }
 
     #[test]
     fn crop_clamps_at_monitor_bottom_right_edges() {
-        let crop = crop_for_monitor(
+        let crop = crop_for_monitor_with_width(
             Point { x: 1919, y: 1079 },
             RECT {
                 left: 0,
@@ -252,11 +269,31 @@ mod tests {
                 right: 1920,
                 bottom: 1080,
             },
+            LOOKUP_REGION_WIDTH,
         )
         .unwrap();
 
         assert_eq!((crop.right, crop.bottom), (1920, 1080));
-        assert_eq!((crop.cursor_x, crop.cursor_y), (639, 191));
-        assert_eq!((crop.screen_left, crop.screen_top), (1280, 888));
+        assert_eq!((crop.cursor_x, crop.cursor_y), (1279, 191));
+        assert_eq!((crop.screen_left, crop.screen_top), (640, 888));
+    }
+
+    #[test]
+    fn hover_crop_clamps_cleanly_at_monitor_edges() {
+        let crop = crop_for_monitor_with_width(
+            Point { x: 1919, y: 1079 },
+            RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            HOVER_REGION_WIDTH,
+        )
+        .unwrap();
+
+        assert_eq!((crop.right, crop.bottom), (1920, 1080));
+        assert_eq!((crop.cursor_x, crop.cursor_y), (1279, 191));
+        assert_eq!((crop.screen_left, crop.screen_top), (640, 888));
     }
 }

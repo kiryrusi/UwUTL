@@ -42,6 +42,20 @@ continues in the notification area.
 A hotkey conflict is reported in the bubble; use Settings to select another
 binding. Hover mode is off by default; press `Alt+W` to toggle it.
 
+## Build the Windows installer
+
+Install Inno Setup 7, then run:
+
+```powershell
+.\scripts\build-installer.cmd
+```
+
+The script builds the release app and creates
+`dist\UwU-Setup-0.1.0.exe`. The installer is per-user and does not require
+administrator access. It includes the MIT license; settings and saved words
+remain in `%LOCALAPPDATA%\WordBubbleAI` after uninstall. The installer is not
+code-signed, so Windows may display a SmartScreen warning.
+
 ## Gemini setup
 
 1. Create a Gemini API key in [Google AI Studio](https://aistudio.google.com/apikey)
@@ -129,7 +143,9 @@ UwU reports the conflict and keeps the previous binding.
 Press `Alt+W` to enable or disable hover mode. When enabled, UwU samples
 the cursor position every 80 ms. It captures and OCRs a region around the
 pointer, then reuses recognized word bounds while the pointer moves within that
-region. A new capture is made only after the pointer leaves the region. Hover
+region. A new capture is made when the pointer leaves the region, after a
+missed scan with no recognized words, or after dwelling on empty space for at
+least 500 ms (and moving at least 12 pixels from the scan origin). Hover
 mode shows no status popup when toggled and stays hidden when the pointer is not
 over a recognized word; while translating, the bubble briefly shows the word
 OCR selected. Ambiguous cursor gaps and OCR tokens containing replacement
@@ -167,11 +183,24 @@ AnkiConnect add-on is used.
   `RegisterHotKey`; it does not install keyboard or mouse hooks or interact
   with game memory or graphics APIs.
 - Each lookup starts one Windows Graphics Capture session for the monitor
-  under the cursor, copies a 640×192-pixel crop from the captured frame, then
-  stops the session. The crop is upscaled and contrast-adjusted in memory
-  before Windows.Media.Ocr processes it. OCR uses a persistent worker and
-  reuses its language engine between lookups. The English OCR language pack
-  must be installed. No image is stored or sent over the network.
+  under the cursor. Both `Alt+Q` and hover capture a 1280×192-pixel crop
+  centered on the cursor and clamped to the monitor. The session stops after
+  one frame. The first OCR pass uses 2×
+  bilinear upscaling with contrast adjustment. If hover finds no word, a later
+  retry falls back to 1× grayscale without contrast stretching; the app does
+  not vote across scale results. OCR uses a persistent worker
+  and reuses its language engine between lookups. Windows OCR requires the
+  matching Windows OCR language pack (English by default). No captured image
+  is stored or sent over the network. Settings let you choose Windows OCR or
+  PaddleOCR through RapidOCR with PP-OCRv6 small. RapidOCR needs internet on
+  first use to download its model to
+  `%LOCALAPPDATA%\WordBubbleAI\models\rapidocr`; subsequent recognition runs
+  locally. RapidOCR uses CTC token alignment to estimate word selection boxes;
+  those boxes are approximate, unlike Windows OCR's word boxes.
+  `scripts\build-installer.cmd` also downloads the pinned ONNX Runtime package
+  and verifies its SHA-256 before packaging it. Non-installer builds need
+  `ORT_DYLIB_PATH` set to a compatible ONNX Runtime 1.24.x DLL unless the DLL
+  is placed beside the executable.
 - Gemini uses the REST `generateContent` endpoint with a JSON response schema.
   Requests have a six-second timeout and include only the selected word and
   source line in the user content.

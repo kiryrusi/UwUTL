@@ -60,7 +60,7 @@ use crate::{
     hotkey, hover, mouse, ocr, offline,
     performance::{self, LookupTimings},
     settings,
-    settings::{AppSettings, SettingsError, TranslationMode},
+    settings::{AppSettings, OcrEngineMode, SettingsError, TranslationMode},
     translation::{self, TranslationError},
     tray::Tray,
     vocabulary::{self, SaveOutcome, VocabularyError},
@@ -71,6 +71,7 @@ const HEIGHT: i32 = 112;
 const HIDE_TIMER: usize = 2;
 const HOVER_TIMER: usize = 4;
 const HOVER_POLL_INTERVAL_MS: u32 = 80;
+const MAX_HOVER_RETRY_ATTEMPTS: u8 = 1;
 const BUBBLE_EDGE_GAP: i32 = 24;
 const BUBBLE_CURSOR_GAP: i32 = 32;
 const MENU_SETTINGS: usize = 10;
@@ -96,8 +97,17 @@ pub struct Overlay {
     hover_lookup_in_flight: bool,
     hover_capture_in_flight: bool,
     hover_region: Option<ocr::OcrRegion>,
+    hover_scan_cursor: Option<mouse::Point>,
+    hover_scan_had_match: bool,
+    hover_retry_attempts: u8,
+    hover_refresh_after: Option<Instant>,
+    hover_scan_pending: bool,
+    hover_refresh_attempts: u8,
+    hover_refresh_stable_scans: u8,
+    hover_candidate_selection: Option<crate::word_detection::WordSelection>,
     hover_active_selection: Option<crate::word_detection::WordSelection>,
     hover_retry_after: Option<Instant>,
+    hover_miss_since: Option<Instant>,
     last_hover_selection: Option<crate::word_detection::WordSelection>,
     last_hover_translation: Option<String>,
     current_selection: Option<crate::word_detection::WordSelection>,
@@ -111,7 +121,7 @@ pub struct Overlay {
 enum WorkerEvent {
     WordRecognized(u64, String),
     Lookup(u64, bool, Result<LookupResult, LookupError>),
-    HoverRegionReady(u64, Result<ocr::OcrRegion, LookupError>),
+    HoverRegionReady(u64, bool, Result<ocr::OcrRegion, LookupError>),
     SettingsLoaded(Result<AppSettings, SettingsError>),
     SettingsReloaded(Result<AppSettings, SettingsError>),
     VocabularySaveFinished {
@@ -199,8 +209,17 @@ fn resolve_translation(
     );
     timings.cache += cache_started.elapsed();
     if let Some(translation) = cached_translation.map_err(LookupError::Cache)? {
-        timings.cache_hit = true;
-        return Ok(translation);
+        let needs_context_fallback = settings.translation_mode == TranslationMode::Argos
+            && offline::needs_context_fallback(
+                selection,
+                &translation,
+                &settings.source_language,
+                &settings.target_language,
+            );
+        if !needs_context_fallback {
+            timings.cache_hit = true;
+            return Ok(translation);
+        }
     }
 
     let translation_started = Instant::now();
@@ -310,8 +329,17 @@ impl Overlay {
             hover_lookup_in_flight: false,
             hover_capture_in_flight: false,
             hover_region: None,
+            hover_scan_cursor: None,
+            hover_scan_had_match: false,
+            hover_retry_attempts: 0,
+            hover_refresh_after: None,
+            hover_scan_pending: false,
+            hover_refresh_attempts: 0,
+            hover_refresh_stable_scans: 0,
+            hover_candidate_selection: None,
             hover_active_selection: None,
             hover_retry_after: None,
+            hover_miss_since: None,
             last_hover_selection: None,
             last_hover_translation: None,
             current_selection: None,
@@ -410,6 +438,7 @@ impl Overlay {
         let gemini = self.gemini.clone();
         let settings = self.settings.clone();
         let translation_mode = settings.translation_mode;
+        let ocr_engine = settings.ocr_engine;
         let hwnd = self.hwnd.0 as usize;
         let requested_at = Instant::now();
         let spawn_result = thread::Builder::new()
@@ -420,9 +449,16 @@ impl Overlay {
                 let captured = capture::capture_around(cursor);
                 timings.capture = capture_started.elapsed();
                 let selection_result = captured.map_err(LookupError::Capture).and_then(|region| {
+                    timings.region_width = region.width;
+                    timings.region_height = region.height;
                     let ocr_started = Instant::now();
-                    let selection = ocr::recognize_word(region, &settings.source_language);
+                    let selection =
+                        ocr::recognize_word(region, &settings.source_language, ocr_engine);
                     timings.ocr = ocr_started.elapsed();
+                    timings.ocr_upscale = match ocr_engine {
+                        OcrEngineMode::Windows => 2,
+                        OcrEngineMode::RapidOcr => 1,
+                    };
                     selection.map_err(LookupError::Ocr)
                 });
                 let result = selection_result.and_then(|selection| {
@@ -453,41 +489,58 @@ impl Overlay {
         }
     }
 
-    fn scan_hover_region(&mut self, cursor: mouse::Point) {
+    fn scan_hover_region(&mut self, cursor: mouse::Point, is_patch: bool) {
         self.hover_capture_in_flight = true;
+        if !is_patch {
+            self.hover_scan_pending = true;
+            self.hover_scan_cursor = Some(cursor);
+            self.hover_scan_had_match = false;
+            self.hover_miss_since = None;
+        }
         let epoch = self.hover_epoch.load(Ordering::Relaxed);
         let sender = self.lookup_sender.clone();
         let hwnd = self.hwnd.0 as usize;
         let source_language = self.settings.source_language.clone();
+        let ocr_engine = self.settings.ocr_engine;
         let translation_mode = self.settings.translation_mode;
+        let retry_attempt = if is_patch { 0 } else { self.hover_retry_attempts };
         let spawn_result = thread::Builder::new()
             .name("wordbubble-hover-scan".to_owned())
             .spawn(move || {
                 let mut timings = LookupTimings::default();
                 let capture_started = Instant::now();
-                let captured = capture::capture_around(cursor);
+                let captured = capture::capture_around_for_hover(cursor);
                 timings.capture = capture_started.elapsed();
                 let result = captured.map_err(LookupError::Capture).and_then(|region| {
+                    timings.region_width = region.width;
+                    timings.region_height = region.height;
                     let ocr_started = Instant::now();
-                    let recognized = ocr::recognize_region(region, &source_language);
+                    let recognized =
+                        ocr::recognize_region(region, &source_language, retry_attempt, ocr_engine);
                     timings.ocr = ocr_started.elapsed();
+                    if let Ok(ref ocr_region) = recognized {
+                        timings.ocr_upscale = ocr_region.upscale();
+                    }
                     recognized.map_err(LookupError::Ocr)
                 });
                 timings.total = timings.capture + timings.ocr;
                 record_lookup_timing(
                     translation_mode,
-                    if result.is_ok() {
-                        "hover_scan_success"
-                    } else {
-                        "hover_scan_error"
+                    match (is_patch, result.is_ok()) {
+                        (true, true) => "hover_patch_success",
+                        (true, false) => "hover_patch_error",
+                        (false, true) => "hover_scan_success",
+                        (false, false) => "hover_scan_error",
                     },
                     &timings,
                 );
-                let _ = sender.send(WorkerEvent::HoverRegionReady(epoch, result));
+                let _ = sender.send(WorkerEvent::HoverRegionReady(epoch, is_patch, result));
                 notify_window(hwnd);
             });
         if let Err(error) = spawn_result {
             self.hover_capture_in_flight = false;
+            self.hover_scan_pending = false;
+            self.hover_refresh_after = None;
             self.hover_retry_after = Some(Instant::now() + Duration::from_millis(500));
             eprintln!("Could not start hover scan: {error}");
         }
@@ -669,16 +722,37 @@ impl Overlay {
                     }
                 }
                 WorkerEvent::Lookup(_, _, _) => {}
-                WorkerEvent::HoverRegionReady(epoch, result)
+                WorkerEvent::HoverRegionReady(epoch, is_patch, result)
                     if epoch == self.hover_epoch.load(Ordering::Relaxed) && self.hover_enabled =>
                 {
                     self.hover_capture_in_flight = false;
-                    match result {
-                        Ok(region) => {
+                    match (is_patch, result) {
+                        (true, Ok(patch_region)) => {
+                            if let Some(existing) = self.hover_region.as_mut() {
+                                let merged = existing.merge_unoccluded_from(&patch_region);
+                                if merged {
+                                    // Clear active selection so the next poll refreshes if the
+                                    // cursor is hovering a word that just got patched.
+                                    self.hover_active_selection = None;
+                                    self.hover_candidate_selection = None;
+                                    self.hover_refresh_stable_scans = 0;
+                                    self.hover_scan_pending = true;
+                                }
+                            }
+                        }
+                        (true, Err(error)) => {
+                            if let Some(existing) = self.hover_region.as_mut() {
+                                existing.mark_patched();
+                            }
+                            eprintln!("Hover unoccluded patch scan failed: {error:?}");
+                        }
+                        (false, Ok(region)) => {
                             self.hover_region = Some(region);
                             self.hover_retry_after = None;
                         }
-                        Err(error) => {
+                        (false, Err(error)) => {
+                            self.hover_scan_pending = false;
+                            self.hover_refresh_after = None;
                             self.hover_region = None;
                             self.hover_retry_after =
                                 Some(Instant::now() + Duration::from_millis(500));
@@ -686,7 +760,7 @@ impl Overlay {
                         }
                     }
                 }
-                WorkerEvent::HoverRegionReady(_, _) => {}
+                WorkerEvent::HoverRegionReady(_, _, _) => {}
                 WorkerEvent::SettingsLoaded(Ok(settings)) => {
                     self.settings_load_pending = false;
                     self.apply_loaded_settings(settings);
@@ -774,7 +848,11 @@ impl Overlay {
             self.hover_epoch.fetch_add(1, Ordering::Relaxed);
             self.hover_capture_in_flight = false;
             self.hover_region = None;
+            self.hover_scan_had_match = false;
+            self.hover_retry_attempts = 0;
             self.hover_retry_after = None;
+            self.hover_miss_since = None;
+            self.reset_hover_refresh();
         }
         if source_language_changed || translation_settings_changed {
             self.last_hover_selection = None;
@@ -784,6 +862,7 @@ impl Overlay {
                 self.hover_lookup_in_flight = false;
             }
             self.hover_active_selection = None;
+            self.reset_hover_refresh();
             self.current_selection = None;
             self.current_translation = None;
             self.hide();
@@ -929,8 +1008,13 @@ impl Overlay {
                 }
                 self.hover_capture_in_flight = false;
                 self.hover_region = None;
+                self.hover_scan_cursor = None;
+                self.hover_scan_had_match = false;
+                self.hover_retry_attempts = 0;
                 self.hover_active_selection = None;
                 self.hover_retry_after = None;
+                self.hover_miss_since = None;
+                self.reset_hover_refresh();
                 self.hide();
             } else if SetTimer(Some(self.hwnd), HOVER_TIMER, HOVER_POLL_INTERVAL_MS, None) == 0 {
                 eprintln!("Could not start hover cursor tracking.");
@@ -940,8 +1024,13 @@ impl Overlay {
                 self.hover_epoch.fetch_add(1, Ordering::Relaxed);
                 self.hover_capture_in_flight = false;
                 self.hover_region = None;
+                self.hover_scan_cursor = None;
+                self.hover_scan_had_match = false;
+                self.hover_retry_attempts = 0;
                 self.hover_active_selection = None;
                 self.hover_retry_after = None;
+                self.hover_miss_since = None;
+                self.reset_hover_refresh();
                 self.hover_lookup_in_flight = false;
                 self.hide();
             }
@@ -963,8 +1052,13 @@ impl Overlay {
                 self.hover_epoch.fetch_add(1, Ordering::Relaxed);
                 self.hover_capture_in_flight = false;
                 self.hover_region = None;
+                self.hover_scan_cursor = None;
+                self.hover_scan_had_match = false;
+                self.hover_retry_attempts = 0;
                 self.hover_active_selection = None;
+                self.hover_miss_since = None;
                 self.hover_lookup_in_flight = false;
+                self.reset_hover_refresh();
                 self.hide();
                 return;
             }
@@ -977,6 +1071,8 @@ impl Overlay {
             .is_some_and(|region| !region.contains(cursor))
         {
             self.hover_region = None;
+            self.hover_retry_attempts = 0;
+            self.hover_miss_since = None;
             self.leave_hover_word();
         }
 
@@ -986,26 +1082,139 @@ impl Overlay {
                     .hover_retry_after
                     .is_none_or(|retry_after| Instant::now() >= retry_after)
             {
-                self.scan_hover_region(cursor);
+                self.scan_hover_region(cursor, false);
             }
             return;
         };
-        match region.select_at(cursor) {
-            Some(selection)
-                if self
-                    .hover_active_selection
-                    .as_ref()
-                    .is_none_or(|active| !hover::same_selection(active, &selection)) =>
-            {
-                self.hover_active_selection = Some(selection.clone());
-                self.lookup_hover_selection(selection);
+        let needs_patch = !self.hover_capture_in_flight && region.needs_unoccluded_patch(cursor);
+        let selection = region.select_at(cursor);
+        if needs_patch {
+            self.scan_hover_region(cursor, true);
+        }
+        if selection.is_some()
+            && self.hover_active_selection.is_some()
+            && !self.hover_capture_in_flight
+            && !self.hover_lookup_in_flight
+            && !self.hover_scan_pending
+            && self
+                .hover_refresh_after
+                .is_some_and(|refresh_after| Instant::now() >= refresh_after)
+            && hover::should_continue_hover_refresh(
+                self.hover_refresh_attempts,
+                self.hover_refresh_stable_scans,
+            )
+        {
+            self.hover_region = None;
+            self.hover_refresh_attempts = self.hover_refresh_attempts.saturating_add(1);
+            self.hover_scan_pending = true;
+            self.hover_refresh_after = None;
+            self.scan_hover_region(cursor, false);
+            return;
+        }
+        match selection {
+            Some(selection) => {
+                self.hover_scan_had_match = true;
+                self.hover_retry_attempts = 0;
+                self.hover_miss_since = None;
+                if self.hover_scan_pending {
+                    self.hover_scan_pending = false;
+                    let same_candidate = self
+                        .hover_candidate_selection
+                        .as_ref()
+                        .is_some_and(|candidate| hover::same_selection(candidate, &selection));
+                    self.hover_refresh_stable_scans = hover::next_stable_hover_refreshes(
+                        self.hover_refresh_stable_scans,
+                        same_candidate,
+                    );
+                    self.hover_candidate_selection = Some(selection.clone());
+
+                    let is_initial_read = self.hover_active_selection.is_none();
+                    let candidate_ready = hover::hover_candidate_is_ready(
+                        self.hover_refresh_stable_scans,
+                        self.hover_refresh_attempts,
+                    );
+                    let active_matches = self
+                        .hover_active_selection
+                        .as_ref()
+                        .is_some_and(|active| hover::same_selection(active, &selection));
+
+                    if is_initial_read || (candidate_ready && !active_matches) {
+                        self.hover_active_selection = Some(selection.clone());
+                        self.lookup_hover_selection(selection);
+                    }
+
+                    if hover::should_continue_hover_refresh(
+                        self.hover_refresh_attempts,
+                        self.hover_refresh_stable_scans,
+                    ) {
+                        self.schedule_hover_refresh();
+                    } else {
+                        self.hover_refresh_after = None;
+                    }
+                } else {
+                    let active_matches = self
+                        .hover_active_selection
+                        .as_ref()
+                        .is_some_and(|active| hover::same_selection(active, &selection));
+                    let candidate_matches = self
+                        .hover_candidate_selection
+                        .as_ref()
+                        .is_some_and(|candidate| hover::same_selection(candidate, &selection));
+                    if active_matches {
+                        return;
+                    }
+                    if candidate_matches
+                        && !hover::hover_candidate_is_ready(
+                            self.hover_refresh_stable_scans,
+                            self.hover_refresh_attempts,
+                        )
+                    {
+                        return;
+                    }
+
+                    self.hover_candidate_selection = Some(selection.clone());
+                    self.hover_refresh_attempts = 0;
+                    self.hover_refresh_stable_scans = 2;
+                    self.hover_active_selection = Some(selection.clone());
+                    self.lookup_hover_selection(selection);
+                    self.schedule_hover_refresh();
+                }
             }
-            Some(_) => {}
-            None => self.leave_hover_word(),
+            None => {
+                self.leave_hover_word();
+                let now = Instant::now();
+                let miss_since = *self.hover_miss_since.get_or_insert(now);
+                let miss_duration_ms = now
+                    .saturating_duration_since(miss_since)
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
+                let pointer_moved = self
+                    .hover_scan_cursor
+                    .is_some_and(|scan_cursor| hover::moved_after_missed_scan(scan_cursor, cursor));
+                if self.hover_scan_cursor.is_some_and(|scan_cursor| {
+                    hover::should_rescan_after_miss(
+                        self.hover_scan_had_match,
+                        self.hover_retry_attempts < MAX_HOVER_RETRY_ATTEMPTS,
+                        scan_cursor,
+                        cursor,
+                        miss_duration_ms,
+                    )
+                }) && self
+                    .hover_retry_after
+                    .is_none_or(|retry_after| now >= retry_after)
+                {
+                    self.hover_region = None;
+                    self.hover_miss_since = None;
+                    self.hover_retry_attempts =
+                        hover::next_retry_attempt(self.hover_retry_attempts, pointer_moved);
+                    self.hover_retry_after = Some(now + Duration::from_millis(500));
+                }
+            }
         }
     }
 
     fn leave_hover_word(&mut self) {
+        self.reset_hover_refresh();
         if self.hover_active_selection.take().is_none() {
             return;
         }
@@ -1017,6 +1226,19 @@ impl Overlay {
         self.current_translation = None;
         self.save_status = SaveStatus::NotAvailable;
         self.hide();
+    }
+
+    fn schedule_hover_refresh(&mut self) {
+        self.hover_refresh_after =
+            Some(Instant::now() + Duration::from_millis(hover::HOVER_REFRESH_INTERVAL_MS));
+    }
+
+    fn reset_hover_refresh(&mut self) {
+        self.hover_refresh_after = None;
+        self.hover_scan_pending = false;
+        self.hover_refresh_attempts = 0;
+        self.hover_refresh_stable_scans = 0;
+        self.hover_candidate_selection = None;
     }
 
     fn hide(&mut self) {
